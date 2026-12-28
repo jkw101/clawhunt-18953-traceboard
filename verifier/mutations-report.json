@@ -1,0 +1,57 @@
+{
+  "total_mutants": 4,
+  "caught_mutants": 4,
+  "passed": true,
+  "mutants": [
+    {
+      "id": "M1",
+      "name": "reintroduce_bloated_payload",
+      "description": "Re-embeds heavy payload_blob (~1.2KB/row) into GET /api/spans list projection",
+      "caught": true,
+      "caught_by": [
+        "T-06",
+        "T-07"
+      ],
+      "failed_count": 2,
+      "total_tests": 18
+    },
+    {
+      "id": "M2",
+      "name": "disable_cache_invalidation",
+      "description": "Turns invalidateOverviewCache() into a no-op so alert/span mutations leave stale cached KPIs",
+      "caught": true,
+      "caught_by": [
+        "T-12",
+        "T-13",
+        "T-16",
+        "T-17",
+        "T-18"
+      ],
+      "failed_count": 5,
+      "total_tests": 18
+    },
+    {
+      "id": "M3",
+      "name": "reintroduce_full_scan_no_cache",
+      "description": "Removes indexes & replaces GET /api/metrics/overview with uncached full-table SELECT * scans",
+      "caught": true,
+      "caught_by": [
+        "T-10"
+      ],
+      "failed_count": 1,
+      "total_tests": 18
+    },
+    {
+      "id": "M4",
+      "name": "ignore_service_filter_in_overview",
+      "description": "Ignores service query parameter in GET /api/metrics/overview returning unfiltered global totals",
+      "caught": true,
+      "caught_by": [
+        "T-11"
+      ],
+      "failed_count": 1,
+      "total_tests": 18
+    }
+  ],
+  "generated_at": "2026-12-28T16:02:49.806Z"
+}

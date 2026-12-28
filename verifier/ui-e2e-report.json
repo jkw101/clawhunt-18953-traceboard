@@ -1,0 +1,61 @@
+{
+  "target": "solution",
+  "total": 8,
+  "passed": 8,
+  "failed": 0,
+  "console_errors": 0,
+  "failed_http_requests": 0,
+  "total_http_requests": 43,
+  "favicon_status": 200,
+  "checks": [
+    {
+      "id": "UI-01",
+      "name": "health_kpis_page1",
+      "passed": true,
+      "detail": "health=\"SQLite: UPSpans: 12000Cache: MISS\""
+    },
+    {
+      "id": "UI-02",
+      "name": "pagination_and_ondemand_detail",
+      "passed": true,
+      "detail": "Verified Page 1<->2 and on-demand payloadBlob detail"
+    },
+    {
+      "id": "UI-03",
+      "name": "service_filter_kpi_sync",
+      "passed": true,
+      "detail": "payment-router spans=1982 -> reset=12000"
+    },
+    {
+      "id": "UI-04",
+      "name": "search_race_condition_guard",
+      "passed": true,
+      "detail": "Delayed q=payments did not overwrite newer q=inventory results"
+    },
+    {
+      "id": "UI-05",
+      "name": "alert_resolve_cache_invalidation",
+      "passed": true,
+      "detail": "openAlerts 222 -> 221"
+    },
+    {
+      "id": "UI-06",
+      "name": "span_ingest_cache_invalidation",
+      "passed": true,
+      "detail": "totalSpans 12000 -> 12001 immediately in UI"
+    },
+    {
+      "id": "UI-07",
+      "name": "reload_sqlite_persistence",
+      "passed": true,
+      "detail": "Reload preserved spans=12001, openAlerts=221"
+    },
+    {
+      "id": "UI-08",
+      "name": "zero_console_and_http_errors",
+      "passed": true,
+      "detail": "consoleErrors=0, failedRequests=0, favicon=200, totalRequests=43"
+    }
+  ],
+  "generated_at": "2026-12-28T16:00:45.834Z"
+}

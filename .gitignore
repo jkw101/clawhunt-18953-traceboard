@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Next.js build outputs
+starter/.next/
+solution/.next/
+starter/out/
+solution/out/
+starter/next-env.d.ts
+solution/next-env.d.ts
+
+# Runtime SQLite databases & temp artifacts
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+.tmp/
+verifier/.tmp/
+data/
+
+# Environment files
+.env
+.env.*
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

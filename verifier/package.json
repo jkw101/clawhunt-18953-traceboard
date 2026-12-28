@@ -1,0 +1,19 @@
+{
+  "name": "traceboard-verifier",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:starter": "node scripts/run-verifier.mjs starter",
+    "test:solution": "node scripts/run-verifier.mjs solution",
+    "test:ui": "node scripts/run-ui-e2e.mjs solution",
+    "test:mutations": "node scripts/run-mutations.mjs",
+    "check:hygiene": "node scripts/check-hygiene.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "typescript": "5.8.3",
+    "vitest": "3.1.4"
+  }
+}

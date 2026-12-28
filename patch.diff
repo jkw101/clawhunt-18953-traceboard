@@ -1,0 +1,718 @@
+diff --git a/starter/src/app/api/alerts/[alertId]/route.ts b/starter/src/app/api/alerts/[alertId]/route.ts
+index ddefd56..10e3ded 100644
+--- a/starter/src/app/api/alerts/[alertId]/route.ts
++++ b/starter/src/app/api/alerts/[alertId]/route.ts
+@@ -1,5 +1,6 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { getDb } from '@/lib/db';
++import { invalidateOverviewCache } from '@/lib/cache';
+ import type { AlertStatus } from '@/lib/types';
+ 
+ export const runtime = 'nodejs';
+@@ -38,6 +39,9 @@ export async function PATCH(
+     const updatedAt = new Date().toISOString();
+     db.prepare('UPDATE alerts SET status = ?, updated_at = ? WHERE alert_id = ?').run(nextStatus, updatedAt, alertId);
+ 
++    // REQ-04: Invalidate overview aggregation cache immediately on alert mutation
++    invalidateOverviewCache();
++
+     const updated = db
+       .prepare(
+         `SELECT a.alert_id, a.span_id, a.service_id, sv.service_name, s.route,
+diff --git a/starter/src/app/api/alerts/route.ts b/starter/src/app/api/alerts/route.ts
+index 0102e99..a65c9cf 100644
+--- a/starter/src/app/api/alerts/route.ts
++++ b/starter/src/app/api/alerts/route.ts
+@@ -6,8 +6,8 @@ export const runtime = 'nodejs';
+ export const dynamic = 'force-dynamic';
+ 
+ /**
+- * STARTER BOTTLENECK (REQ-01, REQ-02):
+- * Scans all alerts without indexes and executes N+1 queries to look up service_name and span route per alert.
++ * Optimized alerts endpoint (REQ-01, REQ-02):
++ * Uses composite indexes, single SQL JOIN for page items, and single SQL aggregate for filtered summary.
+  */
+ export async function GET(req: NextRequest) {
+   try {
+@@ -19,9 +19,9 @@ export async function GET(req: NextRequest) {
+     const severity = (sp.get('severity') || '').trim().toUpperCase();
+     const service = (sp.get('service') || '').trim();
+ 
+-    const allAlerts = db.prepare('SELECT * FROM alerts').all() as Array<Record<string, unknown>>;
++    const whereParts: string[] = [];
++    const params: Array<string | number> = [];
+ 
+-    let targetServiceId: number | null = null;
+     if (service && service !== 'ALL') {
+       const svcRow = db.prepare('SELECT service_id FROM services WHERE service_name = ?').get(service) as
+         | { service_id: number }
+@@ -33,58 +33,74 @@ export async function GET(req: NextRequest) {
+           summary: { total: 0, openCount: 0, acknowledgedCount: 0, resolvedCount: 0, criticalOpenCount: 0 },
+         } satisfies AlertListResponse);
+       }
+-      targetServiceId = Number(svcRow.service_id);
++      whereParts.push('a.service_id = ?');
++      params.push(Number(svcRow.service_id));
+     }
+ 
+-    const filtered = allAlerts
+-      .filter((a) => {
+-        if (targetServiceId !== null && Number(a.service_id) !== targetServiceId) return false;
+-        if (status && status !== 'ALL' && String(a.status) !== status) return false;
+-        if (severity && severity !== 'ALL' && String(a.severity) !== severity) return false;
+-        return true;
+-      })
+-      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
++    if (status && status !== 'ALL') {
++      whereParts.push('a.status = ?');
++      params.push(status);
++    }
+ 
+-    const total = filtered.length;
+-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+-    const pageRows = filtered.slice((page - 1) * pageSize, page * pageSize);
++    if (severity && severity !== 'ALL') {
++      whereParts.push('a.severity = ?');
++      params.push(severity);
++    }
+ 
+-    // STARTER BOTTLENECK: N+1 per alert
+-    const items: AlertView[] = [];
+-    for (const row of pageRows) {
+-      const svc = db
+-        .prepare('SELECT service_name FROM services WHERE service_id = ?')
+-        .get(Number(row.service_id)) as { service_name: string } | undefined;
+-      const span = db
+-        .prepare('SELECT route FROM spans WHERE span_id = ?')
+-        .get(String(row.span_id)) as { route: string } | undefined;
++    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+ 
+-      items.push({
+-        alertId: String(row.alert_id),
+-        spanId: String(row.span_id),
+-        serviceId: Number(row.service_id),
+-        serviceName: svc?.service_name || 'unknown',
+-        route: span?.route || '/',
+-        severity: String(row.severity) as AlertSeverity,
+-        ruleName: String(row.rule_name),
+-        status: String(row.status) as AlertStatus,
+-        createdAt: String(row.created_at),
+-        updatedAt: String(row.updated_at),
+-      });
+-    }
++    const agg = db
++      .prepare(
++        `SELECT COUNT(*) AS total,
++                SUM(CASE WHEN a.status = 'OPEN' THEN 1 ELSE 0 END) AS open_cnt,
++                SUM(CASE WHEN a.status = 'ACKNOWLEDGED' THEN 1 ELSE 0 END) AS ack_cnt,
++                SUM(CASE WHEN a.status = 'RESOLVED' THEN 1 ELSE 0 END) AS res_cnt,
++                SUM(CASE WHEN a.status = 'OPEN' AND a.severity = 'CRITICAL' THEN 1 ELSE 0 END) AS crit_open_cnt
++         FROM alerts a
++         ${whereSql}`
++      )
++      .get(...params) as Record<string, number | null>;
++
++    const total = Number(agg?.total || 0);
++    const totalPages = Math.max(1, Math.ceil(total / pageSize));
++    const offset = (page - 1) * pageSize;
++
++    const rows = db
++      .prepare(
++        `SELECT a.alert_id, a.span_id, a.service_id, sv.service_name, s.route,
++                a.severity, a.rule_name, a.status, a.created_at, a.updated_at
++         FROM alerts a
++         JOIN services sv ON sv.service_id = a.service_id
++         JOIN spans s ON s.span_id = a.span_id
++         ${whereSql}
++         ORDER BY a.created_at DESC, a.alert_id DESC
++         LIMIT ? OFFSET ?`
++      )
++      .all(...params, pageSize, offset) as Array<Record<string, unknown>>;
+ 
+-    const summary = {
+-      total,
+-      openCount: filtered.filter((a) => String(a.status) === 'OPEN').length,
+-      acknowledgedCount: filtered.filter((a) => String(a.status) === 'ACKNOWLEDGED').length,
+-      resolvedCount: filtered.filter((a) => String(a.status) === 'RESOLVED').length,
+-      criticalOpenCount: filtered.filter((a) => String(a.status) === 'OPEN' && String(a.severity) === 'CRITICAL').length,
+-    };
++    const items: AlertView[] = rows.map((row) => ({
++      alertId: String(row.alert_id),
++      spanId: String(row.span_id),
++      serviceId: Number(row.service_id),
++      serviceName: String(row.service_name),
++      route: String(row.route),
++      severity: String(row.severity) as AlertSeverity,
++      ruleName: String(row.rule_name),
++      status: String(row.status) as AlertStatus,
++      createdAt: String(row.created_at),
++      updatedAt: String(row.updated_at),
++    }));
+ 
+     return NextResponse.json({
+       items,
+       pagination: { page, pageSize, total, totalPages },
+-      summary,
++      summary: {
++        total,
++        openCount: Number(agg?.open_cnt || 0),
++        acknowledgedCount: Number(agg?.ack_cnt || 0),
++        resolvedCount: Number(agg?.res_cnt || 0),
++        criticalOpenCount: Number(agg?.crit_open_cnt || 0),
++      },
+     } satisfies AlertListResponse);
+   } catch (err) {
+     return NextResponse.json(
+diff --git a/starter/src/app/api/metrics/overview/route.ts b/starter/src/app/api/metrics/overview/route.ts
+index ef0d985..74d726d 100644
+--- a/starter/src/app/api/metrics/overview/route.ts
++++ b/starter/src/app/api/metrics/overview/route.ts
+@@ -1,5 +1,6 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { getDb } from '@/lib/db';
++import { getCachedOverview, setCachedOverview } from '@/lib/cache';
+ import { REFERENCE_END_ISO } from '@/lib/seed';
+ import type { OverviewMetricsResponse, ServiceSummary } from '@/lib/types';
+ 
+@@ -13,18 +14,32 @@ function computeP95(sortedDurations: number[]): number {
+ }
+ 
+ /**
+- * STARTER BOTTLENECK (REQ-01, REQ-02, REQ-04):
+- * - No caching: recomputes every request from full `SELECT * FROM spans` (including 1.2KB payload_blob)
+- * - Runs per-service N+1 scans over `spans` and `alerts` without composite indexes
++ * Optimized metrics overview endpoint (REQ-01, REQ-02, REQ-04):
++ * - Keyed TTL cache invalidated immediately on span ingest / alert updates
++ * - Single-pass SQL GROUP BY aggregations without loading payload_blob
++ * - Covering index scan for exact P95 computation
+  */
+ export async function GET(req: NextRequest) {
+   try {
+-    const db = getDb();
+     const sp = req.nextUrl.searchParams;
+     const serviceFilter = (sp.get('service') || '').trim();
+     const rawWindow = sp.get('windowHours');
+     const windowHours = rawWindow && Number(rawWindow) > 0 ? Number(rawWindow) : null;
++    const normalizedService = serviceFilter && serviceFilter !== 'ALL' ? serviceFilter : null;
++
++    const cacheKey = `${normalizedService || 'ALL'}::${windowHours ?? 'ALL'}`;
++    const cached = getCachedOverview<OverviewMetricsResponse>(cacheKey);
++    if (cached) {
++      return NextResponse.json({
++        ...cached,
++        cacheMeta: {
++          ...cached.cacheMeta,
++          hit: true,
++        },
++      } satisfies OverviewMetricsResponse);
++    }
+ 
++    const db = getDb();
+     const cutoffIso =
+       windowHours !== null
+         ? new Date(Date.parse(REFERENCE_END_ISO) - windowHours * 3600 * 1000).toISOString()
+@@ -34,61 +49,134 @@ export async function GET(req: NextRequest) {
+       .prepare('SELECT service_id, service_name, tier FROM services ORDER BY service_id ASC')
+       .all() as Array<{ service_id: number; service_name: string; tier: string }>;
+ 
+-    const targetServices =
+-      serviceFilter && serviceFilter !== 'ALL'
+-        ? allServices.filter((s) => s.service_name === serviceFilter)
+-        : allServices;
++    const targetServices = normalizedService
++      ? allServices.filter((s) => s.service_name === normalizedService)
++      : allServices;
++
++    if (targetServices.length === 0) {
++      const emptyPayload: OverviewMetricsResponse = {
++        filter: { service: normalizedService, windowHours },
++        totals: {
++          totalSpans: 0,
++          errorSpans: 0,
++          errorRate: 0,
++          avgDurationMs: 0,
++          p95DurationMs: 0,
++          openAlerts: 0,
++          criticalOpenAlerts: 0,
++        },
++        services: [],
++        cacheMeta: { hit: false, generatedAt: new Date().toISOString() },
++      };
++      setCachedOverview(cacheKey, emptyPayload);
++      return NextResponse.json(emptyPayload);
++    }
++
++    const spanWhere: string[] = [];
++    const spanParams: Array<string | number> = [];
++    if (normalizedService) {
++      spanWhere.push('service_id = ?');
++      spanParams.push(targetServices[0].service_id);
++    }
++    if (cutoffIso) {
++      spanWhere.push('started_at >= ?');
++      spanParams.push(cutoffIso);
++    }
++    const spanWhereSql = spanWhere.length > 0 ? `WHERE ${spanWhere.join(' AND ')}` : '';
++
++    const aggRows = db
++      .prepare(
++        `SELECT service_id,
++                COUNT(*) AS total_spans,
++                SUM(is_error) AS error_spans,
++                SUM(duration_ms) AS sum_duration_ms
++         FROM spans
++         ${spanWhereSql}
++         GROUP BY service_id`
++      )
++      .all(...spanParams) as Array<{
++      service_id: number;
++      total_spans: number;
++      error_spans: number | null;
++      sum_duration_ms: number | null;
++    }>;
++
++    const aggMap = new Map(aggRows.map((r) => [Number(r.service_id), r]));
++
++    // Covering-index lightweight duration scan (only 2 integer columns, zero payload_blob IO)
++    const durRows = db
++      .prepare(`SELECT service_id, duration_ms FROM spans ${spanWhereSql} ORDER BY duration_ms ASC`)
++      .all(...spanParams) as Array<{ service_id: number; duration_ms: number }>;
++
++    const durBySvc = new Map<number, number[]>();
++    const allDurations: number[] = [];
++    for (const r of durRows) {
++      const d = Number(r.duration_ms);
++      allDurations.push(d);
++      const sid = Number(r.service_id);
++      let arr = durBySvc.get(sid);
++      if (!arr) {
++        arr = [];
++        durBySvc.set(sid, arr);
++      }
++      arr.push(d);
++    }
++
++    const alertWhere = normalizedService ? 'WHERE status = ? AND service_id = ?' : 'WHERE status = ?';
++    const alertParams: Array<string | number> = normalizedService
++      ? ['OPEN', targetServices[0].service_id]
++      : ['OPEN'];
++
++    const alertRows = db
++      .prepare(
++        `SELECT service_id,
++                COUNT(*) AS open_alerts,
++                SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END) AS crit_alerts
++         FROM alerts
++         ${alertWhere}
++         GROUP BY service_id`
++      )
++      .all(...alertParams) as Array<{ service_id: number; open_alerts: number; crit_alerts: number | null }>;
++
++    const alertMap = new Map(alertRows.map((r) => [Number(r.service_id), r]));
+ 
+-    // STARTER BOTTLENECK: repeatedly scans SELECT * FROM spans per service with no cache or index
+-    const services: ServiceSummary[] = [];
+-    const allMatchingDurations: number[] = [];
+     let totalSpans = 0;
+     let errorSpans = 0;
+     let totalDurationSum = 0;
+     let openAlerts = 0;
+     let criticalOpenAlerts = 0;
+ 
+-    for (const svc of targetServices) {
+-      const svcSpans = (db.prepare('SELECT * FROM spans').all() as Array<Record<string, unknown>>).filter((r) => {
+-        if (Number(r.service_id) !== svc.service_id) return false;
+-        if (cutoffIso && String(r.started_at) < cutoffIso) return false;
+-        return true;
+-      });
+-
+-      const durations = svcSpans.map((s) => Number(s.duration_ms)).sort((a, b) => a - b);
+-      const svcErrors = svcSpans.filter((s) => Number(s.is_error) === 1).length;
+-      const svcSum = durations.reduce((acc, d) => acc + d, 0);
+-
+-      const svcAlerts = (db.prepare('SELECT * FROM alerts').all() as Array<Record<string, unknown>>).filter(
+-        (a) => Number(a.service_id) === svc.service_id && String(a.status) === 'OPEN'
+-      );
+-      const svcCrit = svcAlerts.filter((a) => String(a.severity) === 'CRITICAL').length;
++    const services: ServiceSummary[] = targetServices.map((svc) => {
++      const agg = aggMap.get(svc.service_id);
++      const al = alertMap.get(svc.service_id);
++      const svcTotal = Number(agg?.total_spans || 0);
++      const svcErrors = Number(agg?.error_spans || 0);
++      const svcSum = Number(agg?.sum_duration_ms || 0);
++      const svcOpen = Number(al?.open_alerts || 0);
++      const svcCrit = Number(al?.crit_alerts || 0);
+ 
+-      totalSpans += svcSpans.length;
++      totalSpans += svcTotal;
+       errorSpans += svcErrors;
+       totalDurationSum += svcSum;
+-      openAlerts += svcAlerts.length;
++      openAlerts += svcOpen;
+       criticalOpenAlerts += svcCrit;
+-      for (const d of durations) allMatchingDurations.push(d);
+ 
+-      services.push({
++      return {
+         serviceId: svc.service_id,
+         serviceName: svc.service_name,
+         tier: svc.tier,
+-        totalSpans: svcSpans.length,
++        totalSpans: svcTotal,
+         errorSpans: svcErrors,
+-        errorRate: svcSpans.length > 0 ? Math.round((svcErrors / svcSpans.length) * 10000) / 100 : 0,
+-        avgDurationMs: svcSpans.length > 0 ? Math.round((svcSum / svcSpans.length) * 10) / 10 : 0,
+-        p95DurationMs: computeP95(durations),
+-        openAlerts: svcAlerts.length,
+-      });
+-    }
+-
+-    allMatchingDurations.sort((a, b) => a - b);
++        errorRate: svcTotal > 0 ? Math.round((svcErrors / svcTotal) * 10000) / 100 : 0,
++        avgDurationMs: svcTotal > 0 ? Math.round((svcSum / svcTotal) * 10) / 10 : 0,
++        p95DurationMs: computeP95(durBySvc.get(svc.service_id) || []),
++        openAlerts: svcOpen,
++      };
++    });
+ 
+     const payload: OverviewMetricsResponse = {
+       filter: {
+-        service: serviceFilter && serviceFilter !== 'ALL' ? serviceFilter : null,
++        service: normalizedService,
+         windowHours,
+       },
+       totals: {
+@@ -96,7 +184,7 @@ export async function GET(req: NextRequest) {
+         errorSpans,
+         errorRate: totalSpans > 0 ? Math.round((errorSpans / totalSpans) * 10000) / 100 : 0,
+         avgDurationMs: totalSpans > 0 ? Math.round((totalDurationSum / totalSpans) * 10) / 10 : 0,
+-        p95DurationMs: computeP95(allMatchingDurations),
++        p95DurationMs: computeP95(allDurations),
+         openAlerts,
+         criticalOpenAlerts,
+       },
+@@ -107,6 +195,7 @@ export async function GET(req: NextRequest) {
+       },
+     };
+ 
++    setCachedOverview(cacheKey, payload);
+     return NextResponse.json(payload);
+   } catch (err) {
+     return NextResponse.json(
+diff --git a/starter/src/app/api/spans/route.ts b/starter/src/app/api/spans/route.ts
+index 6de4b3c..f70db04 100644
+--- a/starter/src/app/api/spans/route.ts
++++ b/starter/src/app/api/spans/route.ts
+@@ -1,16 +1,17 @@
+ import crypto from 'node:crypto';
+ import { NextRequest, NextResponse } from 'next/server';
+ import { getDb } from '@/lib/db';
++import { invalidateOverviewCache } from '@/lib/cache';
+ import type { SpanListItem, SpanListResponse } from '@/lib/types';
+ 
+ export const runtime = 'nodejs';
+ export const dynamic = 'force-dynamic';
+ 
+ /**
+- * STARTER BOTTLENECKS (REQ-01, REQ-02, REQ-03):
+- * 1. Loads ALL 12,000 rows (`SELECT *` including ~1.2KB payload_blob) into Node memory before filtering/slicing.
+- * 2. Executes N+1 queries per returned span (`services` + unindexed `alerts` count).
+- * 3. Returns bloated `payloadBlob` and `tagsJson` on every list item.
++ * Optimized spans list endpoint (REQ-01, REQ-02, REQ-03):
++ * - Parameterized SQL filtering using composite indexes
++ * - Single JOIN + indexed alert count subquery (eliminates N+1)
++ * - Slim column projection (omits ~1.2KB payload_blob and tags_json; fetched on-demand via /api/spans/[spanId])
+  */
+ export async function GET(req: NextRequest) {
+   try {
+@@ -21,13 +22,11 @@ export async function GET(req: NextRequest) {
+     const service = (sp.get('service') || '').trim();
+     const errorsOnly = sp.get('errorsOnly') === 'true';
+     const minDurationMs = Math.max(0, Number(sp.get('minDurationMs') || 0) || 0);
+-    const q = (sp.get('q') || '').trim().toLowerCase();
++    const q = (sp.get('q') || '').trim();
+ 
+-    // STARTER BOTTLENECK: full table SELECT * into memory
+-    const allRows = db.prepare('SELECT * FROM spans').all() as Array<Record<string, unknown>>;
++    const whereParts: string[] = [];
++    const params: Array<string | number> = [];
+ 
+-    // Resolve optional service filter via extra query
+-    let targetServiceId: number | null = null;
+     if (service && service !== 'ALL') {
+       const svcRow = db.prepare('SELECT service_id FROM services WHERE service_name = ?').get(service) as
+         | { service_id: number }
+@@ -38,57 +37,61 @@ export async function GET(req: NextRequest) {
+           pagination: { page, pageSize, total: 0, totalPages: 1 },
+         } satisfies SpanListResponse);
+       }
+-      targetServiceId = Number(svcRow.service_id);
++      whereParts.push('s.service_id = ?');
++      params.push(Number(svcRow.service_id));
+     }
+ 
+-    const filtered = allRows
+-      .filter((row) => {
+-        if (targetServiceId !== null && Number(row.service_id) !== targetServiceId) return false;
+-        if (errorsOnly && Number(row.is_error) !== 1) return false;
+-        if (minDurationMs > 0 && Number(row.duration_ms) < minDurationMs) return false;
+-        if (q) {
+-          const hit =
+-            String(row.span_id).toLowerCase().includes(q) ||
+-            String(row.trace_id).toLowerCase().includes(q) ||
+-            String(row.route).toLowerCase().includes(q);
+-          if (!hit) return false;
+-        }
+-        return true;
+-      })
+-      .sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)));
+-
+-    const total = filtered.length;
+-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+-    const pageRows = filtered.slice((page - 1) * pageSize, page * pageSize);
+-
+-    // STARTER BOTTLENECK: N+1 queries per row + returning bloated payload_blob
+-    const items: SpanListItem[] = [];
+-    for (const row of pageRows) {
+-      const svc = db
+-        .prepare('SELECT service_name FROM services WHERE service_id = ?')
+-        .get(Number(row.service_id)) as { service_name: string } | undefined;
+-      const alertRow = db
+-        .prepare('SELECT COUNT(*) AS cnt FROM alerts WHERE span_id = ?')
+-        .get(String(row.span_id)) as { cnt: number };
+-
+-      items.push({
+-        spanId: String(row.span_id),
+-        traceId: String(row.trace_id),
+-        serviceId: Number(row.service_id),
+-        serviceName: svc?.service_name || 'unknown',
+-        route: String(row.route),
+-        httpMethod: String(row.http_method),
+-        statusCode: Number(row.status_code),
+-        durationMs: Number(row.duration_ms),
+-        isError: Number(row.is_error) === 1,
+-        startedAt: String(row.started_at),
+-        alertCount: Number(alertRow?.cnt || 0),
+-        // STARTER BOTTLENECK: Over-fetching heavy diagnostic blobs on list endpoint
+-        payloadBlob: String(row.payload_blob),
+-        tagsJson: String(row.tags_json),
+-      });
++    if (errorsOnly) {
++      whereParts.push('s.is_error = 1');
++    }
++
++    if (minDurationMs > 0) {
++      whereParts.push('s.duration_ms >= ?');
++      params.push(minDurationMs);
++    }
++
++    if (q) {
++      const like = `%${q}%`;
++      whereParts.push('(s.span_id LIKE ? OR s.trace_id LIKE ? OR s.route LIKE ?)');
++      params.push(like, like, like);
+     }
+ 
++    const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
++
++    const countRow = db
++      .prepare(`SELECT COUNT(*) AS total FROM spans s ${whereSql}`)
++      .get(...params) as { total: number };
++    const total = Number(countRow?.total || 0);
++    const totalPages = Math.max(1, Math.ceil(total / pageSize));
++    const offset = (page - 1) * pageSize;
++
++    const rows = db
++      .prepare(
++        `SELECT s.span_id, s.trace_id, s.service_id, sv.service_name, s.route, s.http_method,
++                s.status_code, s.duration_ms, s.is_error, s.started_at,
++                (SELECT COUNT(*) FROM alerts a WHERE a.span_id = s.span_id) AS alert_count
++         FROM spans s
++         JOIN services sv ON sv.service_id = s.service_id
++         ${whereSql}
++         ORDER BY s.started_at DESC, s.span_id DESC
++         LIMIT ? OFFSET ?`
++      )
++      .all(...params, pageSize, offset) as Array<Record<string, unknown>>;
++
++    const items: SpanListItem[] = rows.map((row) => ({
++      spanId: String(row.span_id),
++      traceId: String(row.trace_id),
++      serviceId: Number(row.service_id),
++      serviceName: String(row.service_name),
++      route: String(row.route),
++      httpMethod: String(row.http_method),
++      statusCode: Number(row.status_code),
++      durationMs: Number(row.duration_ms),
++      isError: Number(row.is_error) === 1,
++      startedAt: String(row.started_at),
++      alertCount: Number(row.alert_count || 0),
++    }));
++
+     return NextResponse.json({
+       items,
+       pagination: { page, pageSize, total, totalPages },
+@@ -167,6 +170,9 @@ export async function POST(req: NextRequest) {
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ).run(spanId, traceId, svc.service_id, route, httpMethod, statusCode, durationMs, isError, startedAt, payloadBlob, tagsJson);
+ 
++    // REQ-04: Invalidate overview aggregation cache immediately on write
++    invalidateOverviewCache();
++
+     return NextResponse.json(
+       {
+         spanId,
+diff --git a/starter/src/components/TraceBoardConsole.tsx b/starter/src/components/TraceBoardConsole.tsx
+index 5decdde..d281d03 100644
+--- a/starter/src/components/TraceBoardConsole.tsx
++++ b/starter/src/components/TraceBoardConsole.tsx
+@@ -1,6 +1,6 @@
+ 'use client';
+ 
+-import React, { useCallback, useEffect, useState } from 'react';
++import React, { useCallback, useEffect, useRef, useState } from 'react';
+ import type {
+   AlertListResponse,
+   AlertStatus,
+@@ -35,6 +35,8 @@ export default function TraceBoardConsole() {
+   const [spanDetail, setSpanDetail] = useState<SpanDetailResponse | null>(null);
+   const [detailLoading, setDetailLoading] = useState(false);
+   const [actionBanner, setActionBanner] = useState<string | null>(null);
++  const spansAbortRef = useRef<AbortController | null>(null);
++  const spansSeqRef = useRef(0);
+ 
+   const loadHealth = useCallback(async () => {
+     try {
+@@ -57,11 +59,16 @@ export default function TraceBoardConsole() {
+   }, [serviceFilter]);
+ 
+   /**
+-   * STARTER BOTTLENECK (REQ-04):
+-   * Plain fetch with NO AbortController and NO request sequence guard;
+-   * overlapping rapid searches can resolve out-of-order and overwrite newer query results.
++   * Race-safe span loader (REQ-04):
++   * Aborts superseded requests via AbortController and guards state updates with a monotonic sequence ID
++   * so out-of-order stale search responses can never overwrite newer query results.
+    */
+   const loadSpans = useCallback(async () => {
++    spansAbortRef.current?.abort();
++    const controller = new AbortController();
++    spansAbortRef.current = controller;
++    const seq = ++spansSeqRef.current;
++
+     try {
+       const qs = new URLSearchParams();
+       qs.set('page', String(spanPage));
+@@ -70,13 +77,20 @@ export default function TraceBoardConsole() {
+       if (errorsOnly) qs.set('errorsOnly', 'true');
+       if (searchQuery.trim()) qs.set('q', searchQuery.trim());
+ 
+-      const res = await fetch(`/api/spans?${qs.toString()}`, { cache: 'no-store' });
+-      if (res.ok) {
++      const res = await fetch(`/api/spans?${qs.toString()}`, {
++        cache: 'no-store',
++        signal: controller.signal,
++      });
++      if (res.ok && seq === spansSeqRef.current) {
+         const data = (await res.json()) as SpanListResponse;
+-        setSpansData(data);
++        if (seq === spansSeqRef.current) {
++          setSpansData(data);
++        }
++      }
++    } catch (err) {
++      if (err instanceof Error && err.name === 'AbortError') {
++        return;
+       }
+-    } catch {
+-      // ignore
+     }
+   }, [spanPage, serviceFilter, errorsOnly, searchQuery]);
+ 
+diff --git a/starter/src/lib/cache.ts b/starter/src/lib/cache.ts
+index 8090bdf..2de26bc 100644
+--- a/starter/src/lib/cache.ts
++++ b/starter/src/lib/cache.ts
+@@ -1,15 +1,29 @@
+-/**
+- * STARTER BOTTLENECK (REQ-04):
+- * Aggregation cache is disabled in starter/; every overview request recomputes from scratch.
+- */
+-export function getCachedOverview<T>(_key: string): T | null {
+-  return null;
++const OVERVIEW_TTL_MS = 30_000;
++
++interface CacheEntry<T> {
++  value: T;
++  expiresAt: number;
++}
++
++const overviewCache = new Map<string, CacheEntry<unknown>>();
++
++export function getCachedOverview<T>(key: string): T | null {
++  const entry = overviewCache.get(key);
++  if (!entry) return null;
++  if (Date.now() > entry.expiresAt) {
++    overviewCache.delete(key);
++    return null;
++  }
++  return entry.value as T;
+ }
+ 
+-export function setCachedOverview<T>(_key: string, _value: T): void {
+-  // No-op in starter
++export function setCachedOverview<T>(key: string, value: T, ttlMs = OVERVIEW_TTL_MS): void {
++  overviewCache.set(key, {
++    value,
++    expiresAt: Date.now() + ttlMs,
++  });
+ }
+ 
+ export function invalidateOverviewCache(): void {
+-  // No-op in starter
++  overviewCache.clear();
+ }
+diff --git a/starter/src/lib/db.ts b/starter/src/lib/db.ts
+index 2ab2801..233dd55 100644
+--- a/starter/src/lib/db.ts
++++ b/starter/src/lib/db.ts
+@@ -10,11 +10,6 @@ export function getDbPath(): string {
+   return process.env.TRACEBOARD_DB_PATH || path.join(process.cwd(), 'data', 'traceboard.sqlite');
+ }
+ 
+-/**
+- * STARTER BOTTLENECK (REQ-02):
+- * Creates services, spans, and alerts tables with NO secondary or composite indexes,
+- * causing full-table scans and temporary B-tree sorts on 12,000 rows.
+- */
+ export function getDb(): DatabaseSync {
+   const targetPath = getDbPath();
+   if (dbInstance && initializedPath === targetPath) {
+@@ -28,7 +23,10 @@ export function getDb(): DatabaseSync {
+ 
+   const db = new DatabaseSync(targetPath);
+   db.exec('PRAGMA journal_mode = WAL;');
++  db.exec('PRAGMA synchronous = NORMAL;');
+   db.exec('PRAGMA busy_timeout = 5000;');
++  db.exec('PRAGMA cache_size = -16000;');
++  db.exec('PRAGMA temp_store = MEMORY;');
+   db.exec('PRAGMA foreign_keys = ON;');
+ 
+   db.exec(`
+@@ -69,6 +67,17 @@ export function getDb(): DatabaseSync {
+ 
+   seedDatabaseIfEmpty(db);
+ 
++  // REQ-02: Composite and covering indexes for 12,000+ spans and alerts
++  db.exec(`
++    CREATE INDEX IF NOT EXISTS idx_spans_started_at ON spans(started_at DESC);
++    CREATE INDEX IF NOT EXISTS idx_spans_service_error_started ON spans(service_id, is_error, started_at DESC);
++    CREATE INDEX IF NOT EXISTS idx_spans_service_started_dur ON spans(service_id, started_at DESC, duration_ms, is_error);
++    CREATE INDEX IF NOT EXISTS idx_spans_duration_started ON spans(duration_ms, started_at DESC);
++    CREATE INDEX IF NOT EXISTS idx_alerts_span_id ON alerts(span_id);
++    CREATE INDEX IF NOT EXISTS idx_alerts_status_severity_created ON alerts(status, severity, created_at DESC);
++    CREATE INDEX IF NOT EXISTS idx_alerts_service_status_sev ON alerts(service_id, status, severity);
++  `);
++
+   dbInstance = db;
+   initializedPath = targetPath;
+   return db;
